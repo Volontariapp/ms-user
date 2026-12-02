@@ -1,72 +1,120 @@
-# Microservice User (ms-user)
+# ms-user
 
-## Project Overview & Value Proposition
+User identity, authentication, profiles, badges and leaderboard service of the Volontariapp platform, exposed over gRPC.
 
-Le microservice **`ms-user`** est responsable de la gestion de l'identité et des profils au sein de l'écosystème Volontariapp. Conçu comme un service backend pur et headless, il ne communique avec l'extérieur qu'au travers de contrats d'interface stricts (gRPC).
+## Overview
 
-Sa proposition de valeur réside dans l'isolation des données utilisateur (Single Source of Truth des profils) et dans sa scalabilité indépendante. Il reçoit des requêtes pré-validées et pré-authentifiées par l'API Gateway via un token interne sécurisé, ce qui lui permet de se concentrer exclusivement sur la logique métier propre au cycle de vie de l'utilisateur, tout en garantissant la cohérence des données via le pattern Outbox.
+- Owns the user accounts in a dedicated PostgreSQL database (`ms_user`): sign-up, login, token refresh, profile updates, account deletion, badges, impact score and leaderboard.
+- Headless service: it only exposes gRPC endpoints (contracts from `proto-registry`, consumed through `@volontariapp/contracts` and `@volontariapp/contracts-nest`). Clients reach it through the `api-gateway`, which forwards a signed internal token checked by `@volontariapp/auth`.
+- Business logic, entities and repositories live in the shared package `@volontariapp/domain-user` (in `npm-packages`). This repository holds the NestJS wiring, gRPC controllers, DTOs and migrations.
+- Calls `ms-social` over gRPC to resolve follows, followers, event participants and post likers into user profiles, and `ms-storage` (through `@volontariapp/storage-client`) for avatar files.
+- Publishes domain events through the transactional outbox (`event_queue` table), relayed to Redis Streams by `outbox-runners`.
 
-## Key Features
+## gRPC API
 
-- **Gestion des Identités et Profils** : Création, mise à jour et lecture des profils utilisateurs.
-- **Communication gRPC Hautes Performances** : Exposition des endpoints RPC définis dans le registre de contrats (`proto-registry`).
-- **Délégation de l'Autorisation** : S'appuie sur le token interne généré par l'API Gateway (qui gère le RBAC) pour le contexte d'exécution de la requête.
-- **Publication d'Événements (Outbox Pattern)** : Enregistrement transactionnel des événements de domaine (ex: `UserCreated`) qui seront ensuite propagés de manière asynchrone par les `outbox-runners`.
-- **Réutilisabilité Métier (DRY)** : S'appuie entièrement sur le module isolé `@volontariapp/domain-user` pour la logique métier, les entités et les dépôts de données.
+| Service | Methods |
+| :--- | :--- |
+| User (commands) | `SignUp`, `Login`, `RefreshToken`, `UpdateUser`, `DeleteUser`, `AddBadgeToUser`, `RemoveBadgeFromUser`, `IncrementImpactScore`, `AdminUpdateUser`, `AdminDeleteUser` |
+| User (queries) | `GetUser`, `GetUsersByIds`, `ListUsers`, `GetPublicUser`, `AdminGetUser`, `GetMyFollowsProfiles`, `GetMyFollowersProfiles`, `GetEventParticipantsProfiles`, `GetPostLikersProfiles`, `GetLeaderboard`, `GetMyRank` |
+| Badge | `CreateBadge`, `UpdateBadge`, `DeleteBadge`, `GetBadge`, `GetBadgeBySlug`, `ListBadges`, `GetMyBadgeProgress` |
 
-## Tech Stack & Dependencies
+Controllers live in `src/modules/user/controllers/` (split into `command/` and `queries/`).
 
-| Composant                 | Technologie                     | Usage / Rôle                                                       |
-| :------------------------ | :------------------------------ | :----------------------------------------------------------------- |
-| **Framework Base**        | NestJS                          | Injection de dépendances et orchestration des modules.             |
-| **Logique Métier**        | `@volontariapp/domain-user`     | Paquet interne contenant les entités DDD et cas d'usage.           |
-| **Persistance**           | PostgreSQL & TypeORM            | Stockage relationnel robuste pour les données de profil.           |
-| **Messagerie Asynchrone** | BullMQ / `@volontariapp/outbox` | Implémentation du pattern Outbox pour l'Event-Driven Architecture. |
-| **Communication RPC**     | gRPC (`@grpc/grpc-js`)          | Serveur RPC pour recevoir les requêtes de l'API Gateway.           |
+When a write operation fails for a reason other than a client error (400, 404, 409), `BaseCommandController.withFallback` stores a fallback job in `jobs_outbox` (queue `UserQueue.FALLBACK_USER`) and answers with `FALLBACK_ACTIVATED`.
 
-## Getting Started
+## Events
 
-### Prérequis
+| Event | Produced by |
+| :--- | :--- |
+| `user.created` | PostgreSQL trigger on the users table (`src/migrations/domain/1792400000000-RefreshUserCreatedTrigger.ts`) |
+| `user.deleted` | `@volontariapp/domain-user` when an account deletion is requested; fanned out to the social, post, event, storage and ranking post-processors and to `ws-service` |
+| `user.avatar_replaced` | `@volontariapp/domain-user` when the avatar changes |
 
-- **Node.js** (>= 24.14.0)
-- **Package Manager** : Yarn v4 (`corepack enable`)
-- Infrastructure de base de données (PostgreSQL) et de cache/queue (Redis) accessibles.
+## Getting started
 
-### Installation
+### Prerequisites
+
+- Node.js 24 (the version used by the `Dockerfile`)
+- Yarn 4 (`corepack enable`)
+- A PostgreSQL instance; the shared local stack (PostgreSQL, Redis, and more) is provided by [`ci-tools`](https://github.com/Volontariapp/ci-tools)
+- The key files referenced by the `auth` configuration (`certs/` by default)
+
+### Install and run
 
 ```bash
-cd ms-user
 yarn install
+
+# Run the database migrations against the local database
+yarn migration:run:local
+
+# Start with hot reload (NODE_ENV=local, or start:dev for NODE_ENV=development)
+yarn start:local
 ```
 
-### Configuration (.env)
+The process serves gRPC on `microServices.msUserUrl` (default `localhost:5001`) and an HTTP server on `port` (default `3001`) for the health endpoint and Swagger UI (`/api`).
 
-Les variables d'environnement nécessaires incluent les informations de connexion à PostgreSQL (via TypeORM), les accès à l'instance Redis (pour BullMQ), et la configuration du port gRPC (généralement 50051 en local).
-
-### Commandes d'Exécution
+### Tests and lint
 
 ```bash
-# Mode développement avec Hot-Reload
-yarn start:dev
-
-# Génération et application des migrations de base de données
-yarn migration:generate
-yarn migration:run:dev
+yarn test        # unit tests (*.spec.ts under src/)
+yarn test:cov    # with coverage
+yarn lint
 ```
 
-## Testing
+End-to-end tests run in CI through the shared `ci-tools` E2E orchestrator, not from this repository.
 
-Le microservice s'appuie sur une infrastructure de test conteneurisée gérée centralement.
-
-- **Tests Unitaires et d'Intégration** : Effectués en grande partie au sein du monorepo `npm-packages` dans le périmètre du `@volontariapp/domain-user`.
-- **Tests End-to-End (E2E)** : Requiert le provisionnement de l'infrastructure via le sous-module **`ci-tools`** (qui déploie des conteneurs PostgreSQL et Redis éphémères pour garantir l'isolation et la reproductibilité des tests).
+### Migrations
 
 ```bash
-yarn test:e2e
+yarn migration:generate                # generate a migration from entity changes
+yarn migration:run:<local|dev|test|prod>
+yarn migration:revert:<local|dev|test|prod>
 ```
 
-## CI/CD & Deployment
+Migrations are split into `src/migrations/common/` (outbox, `event_queue`, `job_audit`, shared across services) and `src/migrations/domain/` (users, badges, badge progress, impact score credits, deletion status, avatar).
 
-- **Containerisation** : L'application est buildée sous forme d'image OCI via un `Dockerfile` optimisé multi-stage.
-- **Continuous Integration** : Exécutée par GitHub Actions, validant le linting, les tests E2E et la construction de l'image.
-- **Déploiement** : Opéré de manière déclarative (GitOps) sans contraintes spécifiques de multi-tenancy ou de sharding au niveau de la base de données.
+## Configuration
+
+Configuration is loaded by `@volontariapp/config` from `config/*.config.json` (selected by `NODE_ENV`) and validated against `CustomConfig` (`src/config/base-config.ts`). Environment variables override values through `config/custom-env-vars.json`:
+
+| Variable | Config key | Purpose |
+| :--- | :--- | :--- |
+| `PORT` | `port` | HTTP port (health, Swagger) |
+| `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, `DB_NAME`, `DB_MAX_POOL_SIZE`, `DB_SSL` | `db.*` | PostgreSQL connection |
+| `LOGGER_LEVEL`, `LOGGER_FORMAT` | `logger.*` | Logging |
+| `AUTH_INTERNAL_PUBLIC_KEY_PATH` | `auth.internalPublicKeyPath` | Verifies the internal token minted by the gateway |
+| `AUTH_ACCESS_TOKEN_PRIVATE_KEY_PATH`, `AUTH_REFRESH_TOKEN_PRIVATE_KEY_PATH`, `AUTH_REFRESH_TOKEN_PUBLIC_KEY_PATH` | `auth.*` | Signing and verifying access and refresh tokens |
+| `AUTH_ACCESS_TOKEN_EXPIRES_IN`, `AUTH_REFRESH_TOKEN_EXPIRES_IN` | `auth.*` | Token lifetimes (defaults `15m` and `7d`) |
+| `MS_USER_URL`, `MS_POST_URL`, `MS_EVENT_URL`, `MS_SOCIAL_URL`, `MS_WS_URL`, `MS_STORAGE_URL` | `microServices.*` | gRPC addresses (own listen address and peers) |
+| `EMAIL_ENCRYPTION_SECRET` | `emailEncryptionSecret` | Key used to encrypt email addresses at rest |
+
+## Project structure
+
+```text
+src/
+├── main.ts                 # Bootstrap: config, logger, Swagger, gRPC microservice
+├── app.module.ts           # Auth, health check, validation pipe, exception filter
+├── config/                 # CustomConfig, AppConfigService, TypeORM data source
+├── grpc/                   # gRPC client registrations
+├── migrations/
+│   ├── common/             # Outbox and job audit tables, shared across services
+│   └── domain/             # User domain schema
+├── providers/database/     # TypeORM module
+└── modules/user/           # Controllers, DTOs, transformers, gRPC clients, services
+```
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the split between this service and `@volontariapp/domain-user`.
+
+## CI/CD
+
+`.github/workflows/ci.yml` calls the reusable workflows of `ci-tools`: lint, tests and build, Docker image build and push, the E2E orchestrator, an E2E matrix check, and on `main` an update of the submodule in the `deploy` repository (GitOps with ArgoCD).
+
+## Related repositories
+
+- [api-gateway](https://github.com/Volontariapp/api-gateway): REST entry point that calls this service
+- [npm-packages](https://github.com/Volontariapp/npm-packages): `@volontariapp/domain-user` and the shared packages
+- [proto-registry](https://github.com/Volontariapp/proto-registry): gRPC contracts
+- [ms-social](https://github.com/Volontariapp/ms-social), [ms-storage](https://github.com/Volontariapp/ms-storage): services called by `ms-user`
+- [outbox-runners](https://github.com/Volontariapp/outbox-runners), [post-processors-runner](https://github.com/Volontariapp/post-processors-runner): event relay and consumers
+- [ci-tools](https://github.com/Volontariapp/ci-tools), [deploy](https://github.com/Volontariapp/deploy)
+- Organization: https://github.com/Volontariapp
