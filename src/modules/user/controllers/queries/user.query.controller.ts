@@ -72,6 +72,7 @@ export class UserQueryController {
     };
   }
 
+  @UseGuards(GrpcInternalGuard)
   @GrpcMethod(USER_SERVICE_NAME, USER_QUERY_METHODS.LIST_USERS)
   async listUsers(@Payload() data: ListUsersQueryDTO): Promise<ListUsersResponseDTO> {
     this.logger.debug('gRPC: Listing all users');
