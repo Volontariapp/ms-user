@@ -7,7 +7,8 @@ import { AdminGetUserQueryDTO } from '../../dto/request/query/admin-get-user.que
 import { GetUsersByIdsQueryDTO } from '../../dto/request/query/get-users-by-ids.query.dto';
 import { UserFactory } from '../../../../__test-utils__/factories/user.factory';
 import type { AuthUser } from '@volontariapp/auth';
-import { JwtService } from '@volontariapp/auth';
+import { GrpcInternalGuard, JwtService } from '@volontariapp/auth';
+import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { SocialRelationshipQueryClientService } from '../../clients/social-relationship.query-client';
 import { SocialParticipationQueryClientService } from '../../clients/social-participation.query-client';
 import { SocialInteractionQueryClientService } from '../../clients/social-interaction.query-client';
@@ -200,6 +201,14 @@ describe('UserQueryController', () => {
   });
 
   describe('listUsers', () => {
+    it('should require the internal token (it returns decrypted emails)', () => {
+      const guards: unknown = Reflect.getMetadata(
+        GUARDS_METADATA,
+        UserQueryController.prototype.listUsers,
+      );
+      expect(guards).toEqual([GrpcInternalGuard]);
+    });
+
     it('doit renvoyer le total exact et exclure PENDING_DELETION via findPage', async () => {
       const pageUsers = [UserFactory.create({ id: ID_A }), UserFactory.create({ id: ID_B })];
       userService.findPage.mockResolvedValue(new UserListResult(pageUsers, 25));
